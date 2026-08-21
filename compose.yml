@@ -1,0 +1,72 @@
+# takapy-code を docker compose で動かす。
+#
+# 使い方:
+#   # ワンショット CLI 実行 (.env が必要)
+#   docker compose run --rm cli "README.md のタイトルを大文字に"
+#
+#   # 拡張版 (引数なしで REPL、引数ありでワンショット)
+#   docker compose run --rm ext
+#   docker compose run --rm ext "README.md のタイトルを大文字に"
+#
+#   # 開発: 対話シェル (ソースを bind mount)
+#   docker compose run --rm dev bash
+#
+#   # テスト実行
+#   docker compose run --rm test
+
+services:
+  cli:
+    build:
+      context: .
+      target: runtime
+    image: takapy-code:latest
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./workspace:/workspace
+    stdin_open: true
+    tty: true
+
+  # 拡張版 (REPL / plan モード / MCP)。イメージは cli と共通で、
+  # エントリポイントを takapy-code-ext に差し替えただけ。
+  # entrypoint を上書きするとイメージ側の CMD ["--help"] は無効になるため、
+  # 引数なしの `docker compose run --rm ext` はそのまま REPL になる。
+  ext:
+    build:
+      context: .
+      target: runtime
+    image: takapy-code:latest
+    entrypoint: ["takapy-code-ext", "--workspace", "/workspace"]
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./workspace:/workspace
+    stdin_open: true
+    tty: true
+
+  dev:
+    build:
+      context: .
+      target: dev
+    image: takapy-code:dev
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - .:/opt/takapy_code
+      - ./workspace:/workspace
+    working_dir: /opt/takapy_code
+    stdin_open: true
+    tty: true
+
+  test:
+    build:
+      context: .
+      target: dev
+    image: takapy-code:dev
+    volumes:
+      - .:/opt/takapy_code
+    working_dir: /opt/takapy_code
+    command: ["pytest", "-v"]

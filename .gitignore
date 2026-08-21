@@ -1,0 +1,24 @@
+
+# SDD working artifacts (session-local, not part of the repo)
+.superpowers/
+.claude/settings.local.json
+
+# API キーなどの秘密情報。README は `cp .env.example .env` を案内しているので、
+# リポジトリ側で必ず無視する (.env.example だけ追跡する)
+.env
+.env.*
+!.env.example
+
+# エージェントの生成物。workspace 内は .gitkeep だけ追跡する
+workspace/*
+!workspace/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/

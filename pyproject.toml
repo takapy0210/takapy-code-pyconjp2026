@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "takapy-code"
+version = "0.1.0"
+description = "フレームワークに頼らず、標準ライブラリと最小限の LLM SDK だけで実装したコーディングエージェント"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "takapy" }]
+keywords = ["llm", "ai", "agent", "coding-agent", "anthropic", "openai", "gemini"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+dependencies = [
+    "anthropic>=0.40.0",
+    "openai>=1.50.0",
+    "google-genai>=0.3.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.urls]
+Repository = "https://github.com/takapy0210/takapy-code-pyconjp2026"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23.0"]
+
+[project.scripts]
+takapy-code = "takapy_code.cli:main"
+takapy-code-ext = "takapy_code.ext.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["takapy_code*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
