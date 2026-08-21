@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import sys
 
 import pytest
 
@@ -118,6 +119,119 @@ async def test_approval_discards_leftover_input() -> None:
     finally:
         stream.close()
         os.close(master)
+
+
+@pytest.mark.asyncio
+async def test_approval_stays_quiet_for_blank_leftover_input() -> None:
+    """貼り付け直後に押した Enter (空行) は黙って捨てる — 警告はノイズになる。"""
+    master, stream = _open_pty()
+
+    async def _approve(tool_name, args):
+        return True
+
+    try:
+        os.write(master, "\n".encode("utf-8"))
+        wrapped = ext_cli._with_stdin_drain(_approve, stream)
+        assert await wrapped("writeFile", {}) is True
+        assert ext_cli._has_pending_input(stream, 0.05) is False
+    finally:
+        stream.close()
+        os.close(master)
+
+
+@pytest.mark.asyncio
+async def test_approval_warns_only_about_meaningful_leftover_input(capsys) -> None:
+    """空行と一緒でも、中身のある行を捨てたときは行数を知らせる。"""
+    master, stream = _open_pty()
+
+    async def _approve(tool_name, args):
+        return True
+
+    try:
+        os.write(master, "\n捨てられる行\n\n".encode("utf-8"))
+        wrapped = ext_cli._with_stdin_drain(_approve, stream)
+        assert await wrapped("writeFile", {}) is True
+    finally:
+        stream.close()
+        os.close(master)
+    assert "破棄しました" in capsys.readouterr().err
+
+
+def test_format_received_reports_lines_and_chars() -> None:
+    """受付ログ: 1 行なら文字数だけ、複数行なら行数も出す。"""
+    assert ext_cli._format_received("迷路を書いて。") == "[受付: 7 文字]"
+    assert ext_cli._format_received("1 行目\n2 行目") == "[受付: 2 行 / 9 文字]"
+
+
+class _FakeTty(io.StringIO):
+    """tty のふりをする stdout (スピナーは非 tty では何も書かない)。"""
+
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.mark.asyncio
+async def test_spinner_draws_then_clears_its_line(monkeypatch) -> None:
+    """スピナーは処理中を描き、止めるときに自分の行を消す。"""
+    fake = _FakeTty()
+    monkeypatch.setattr(sys, "stdout", fake)
+    spinner = ext_cli._Spinner()
+    spinner.start()
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+    spinner.stop()
+    drawn = fake.getvalue()
+    assert "processing..." in drawn
+    assert drawn.endswith(ext_cli._CLEAR_LINE)  # 行を消して終わる
+    # 止めたあとは 1 文字も書かない (LLM の出力を汚さない)
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+    assert fake.getvalue() == drawn
+
+
+@pytest.mark.asyncio
+async def test_spinner_is_silent_when_stdout_is_not_a_tty(monkeypatch) -> None:
+    """パイプ / CI では制御文字を混ぜない。"""
+    fake = io.StringIO()  # isatty() は False
+    monkeypatch.setattr(sys, "stdout", fake)
+    spinner = ext_cli._Spinner()
+    spinner.start()
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+    spinner.stop()
+    assert fake.getvalue() == ""
+
+
+@pytest.mark.asyncio
+async def test_on_text_stops_spinner_before_writing(monkeypatch) -> None:
+    """最初の応答が届いた時点でスピナーは消え、以降テキストだけが流れる。"""
+    fake = _FakeTty()
+    monkeypatch.setattr(sys, "stdout", fake)
+    spinner = ext_cli._Spinner()
+    spinner.start()
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+    ext_cli._make_on_text(spinner)("こんにちは")
+    assert fake.getvalue().endswith(ext_cli._CLEAR_LINE + "こんにちは")
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+    assert fake.getvalue().endswith("こんにちは")  # 上書きされない
+
+
+@pytest.mark.asyncio
+async def test_spinner_hooks_pause_before_tool_and_resume_after(monkeypatch) -> None:
+    """ツールの出力 (承認プロンプト) の前で止まり、実行後に再開する。"""
+    fake = _FakeTty()
+    monkeypatch.setattr(sys, "stdout", fake)
+    spinner = ext_cli._Spinner()
+    spinner.start()
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+
+    decision = await ext_cli._spinner_pause_hook(spinner)("writeFile", {})
+    assert decision.allow is True  # UX のフックが実行をブロックしないこと
+    paused = fake.getvalue()
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+    assert fake.getvalue() == paused  # 承認プロンプト中は静か
+
+    await ext_cli._spinner_resume_hook(spinner)("writeFile", {}, "ok")
+    await asyncio.sleep(ext_cli.SPINNER_INTERVAL_SECONDS * 2)
+    assert fake.getvalue() != paused  # 次の LLM 待ちで再開
+    spinner.stop()
 
 
 def _make_state(mode: str):

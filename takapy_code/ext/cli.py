@@ -11,6 +11,7 @@ import asyncio
 import select
 import signal
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO
@@ -23,6 +24,7 @@ from ..tools import all_tools, set_workspace_root
 from ..types import Message
 from .agent import ExtAgent, ExtAgentConfig
 from .compaction import CompactionConfig, compact
+from .hooks import HookDecision, PostToolHook, PreToolHook
 from .mcp.bridge import load_mcp_tools
 from .mcp.client import MCPClient
 from .permissions import make_approval_func
@@ -78,6 +80,7 @@ class ReplState:
     messages: Optional[List[Message]]
     agent: ExtAgent
     workspace: Optional[Path] = None
+    spinner: Optional["_Spinner"] = None
 
 
 def handle_slash_command(line: str, state: ReplState) -> Optional[str]:
@@ -131,8 +134,81 @@ def _build_model(args: argparse.Namespace):
         raise SystemExit(str(exc)) from exc
 
 
-def _make_on_text() -> Callable[[str], None]:
+# スピナーの 1 コマあたりの表示時間。
+SPINNER_INTERVAL_SECONDS = 0.12
+# 自分が書いた 1 行だけを消すエスケープ (行頭に戻る → 行を消す)。
+_CLEAR_LINE = "\r\033[2K"
+
+
+class _Spinner:
+    """LLM を待っている間だけ「処理中」を 1 行で示すスピナー。
+
+    自分が書いた行は自分で消してから止まる (他の出力と行を共有しない) のが
+    要点。tty でないとき (パイプ / CI) は何も書かない。
+    """
+
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self, label: str = "processing") -> None:
+        self._label = label
+        self._task: Optional[asyncio.Task] = None
+        self._started_at = 0.0
+
+    def start(self) -> None:
+        """回し始める (すでに回っている / 非 tty なら何もしない)。"""
+        if self._task is not None or not sys.stdout.isatty():
+            return
+        self._started_at = time.monotonic()
+        self._task = asyncio.ensure_future(self._animate())
+
+    def stop(self) -> None:
+        """止めて行を消す。何度呼んでも安全 (出力の直前に毎回呼ぶ)。"""
+        if self._task is None:
+            return
+        self._task.cancel()
+        self._task = None
+        sys.stdout.write(_CLEAR_LINE)
+        sys.stdout.flush()
+
+    async def _animate(self) -> None:
+        frame = 0
+        try:
+            while True:
+                elapsed = time.monotonic() - self._started_at
+                sys.stdout.write(
+                    f"{_CLEAR_LINE}{self.FRAMES[frame % len(self.FRAMES)]} "
+                    f"{self._label}... ({elapsed:.0f}s)"
+                )
+                sys.stdout.flush()
+                frame += 1
+                await asyncio.sleep(SPINNER_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            pass  # 行の消去は stop() 側で済んでいる
+
+
+def _spinner_pause_hook(spinner: _Spinner) -> PreToolHook:
+    """ツールの出力 (承認プロンプト等) の前にスピナーを止める pre フック。"""
+
+    async def _hook(tool_name: str, args: Dict[str, Any]) -> HookDecision:
+        spinner.stop()
+        return HookDecision(allow=True)
+
+    return _hook
+
+
+def _spinner_resume_hook(spinner: _Spinner) -> PostToolHook:
+    """ツール実行後、次の LLM 呼び出しを待つ間スピナーを再開する post フック。"""
+
+    async def _hook(tool_name: str, args: Dict[str, Any], result: str) -> None:
+        spinner.start()
+
+    return _hook
+
+
+def _make_on_text(spinner: Optional[_Spinner] = None) -> Callable[[str], None]:
     def _on_text(text: str) -> None:
+        if spinner is not None:
+            spinner.stop()  # 応答が届き始めたらスピナーは役目を終える
         sys.stdout.write(text)
         sys.stdout.flush()
 
@@ -140,10 +216,17 @@ def _make_on_text() -> Callable[[str], None]:
 
 
 async def _run_turn(state: ReplState, task: str, no_stream: bool) -> None:
-    on_text = None if no_stream else _make_on_text()
-    result = await state.agent.generate(
-        task, messages=state.messages, on_text=on_text
-    )
+    spinner = state.spinner
+    on_text = None if no_stream else _make_on_text(spinner)
+    try:
+        if spinner is not None:
+            spinner.start()
+        result = await state.agent.generate(
+            task, messages=state.messages, on_text=on_text
+        )
+    finally:
+        if spinner is not None:
+            spinner.stop()  # 中断・例外でも行を残さない
     state.messages = result["messages"]
     if no_stream:
         sys.stdout.write(result["text"])
@@ -193,6 +276,18 @@ def _read_prompt(stream: TextIO) -> str:
     return "".join(lines)
 
 
+def _format_received(prompt: str) -> str:
+    """受け付けたプロンプトの規模を 1 行で返す。
+
+    貼り付けは Enter を待たずに確定する (続きの行が届かなくなった時点で送信) ため、
+    「どこまでが 1 ターンとして受け付けられたか」を毎回表示して分かるようにする。
+    """
+    lines = prompt.splitlines()
+    if len(lines) <= 1:
+        return f"[受付: {len(prompt)} 文字]"
+    return f"[受付: {len(lines)} 行 / {len(prompt)} 文字]"
+
+
 def _with_stdin_drain(approval_func: ApprovalFn, stream: TextIO) -> ApprovalFn:
     """承認プロンプトの前に、取りこぼした入力行を捨てる approval_func を返す。
 
@@ -201,13 +296,19 @@ def _with_stdin_drain(approval_func: ApprovalFn, stream: TextIO) -> ApprovalFn:
     """
 
     async def _approve(tool_name: str, args: Dict[str, Any]) -> bool:
-        discarded = 0
+        discarded: List[str] = []
         while _has_pending_input(stream, PASTE_IDLE_SECONDS):
-            if not stream.readline():
+            following = stream.readline()
+            if not following:
                 break
-            discarded += 1
-        if discarded:
-            sys.stderr.write(f"\n[承認待ちでない入力 {discarded} 行を破棄しました]\n")
+            discarded.append(following)
+        # 貼り付け直後に押した Enter などの空行は黙って捨てる。
+        # 中身のある行を捨てたときだけ、失われた入力として知らせる。
+        meaningful = [text for text in discarded if text.strip()]
+        if meaningful:
+            sys.stderr.write(
+                f"\n[承認待ちでない入力 {len(meaningful)} 行を破棄しました]\n"
+            )
         return await approval_func(tool_name, args)
 
     return _approve
@@ -225,6 +326,8 @@ async def _repl(state: ReplState, args: argparse.Namespace) -> int:
         line = line.strip()
         if not line:
             continue
+        sys.stdout.write(_format_received(line) + "\n")
+        sys.stdout.flush()
         shown = handle_slash_command(line, state)
         if shown == "__compact__":
             if state.messages is None:
@@ -309,6 +412,7 @@ async def _run(args: argparse.Namespace) -> int:
     set_workspace_root(workspace)
 
     model = _build_model(args)
+    spinner = _Spinner()
     tools = list(all_tools) + [create_task_tool(model)]
     mcp_clients: List[MCPClient] = []
     if args.mcp_config:
@@ -325,6 +429,8 @@ async def _run(args: argparse.Namespace) -> int:
                 max_steps=args.max_steps,
                 verbose=args.verbose,
                 permission_mode=args.mode,
+                pre_tool_hooks=[_spinner_pause_hook(spinner)],
+                post_tool_hooks=[_spinner_resume_hook(spinner)],
                 compaction=(
                     CompactionConfig(context_limit=args.context_limit)
                     if args.context_limit
@@ -333,7 +439,11 @@ async def _run(args: argparse.Namespace) -> int:
             )
         )
         state = ReplState(
-            mode=args.mode, messages=None, agent=agent, workspace=workspace
+            mode=args.mode,
+            messages=None,
+            agent=agent,
+            workspace=workspace,
+            spinner=spinner,
         )
         _apply_mode(state)
 
